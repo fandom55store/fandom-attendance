@@ -1,6 +1,6 @@
 // node tests/e2e.js  — محتاج الداتا بيز المحلية والسيرفر شغالين (شوف README)
 const { chromium } = require("playwright"), http = require("http"), fs = require("fs"), path = require("path"), { execFileSync } = require("child_process"), crypto = require("crypto");
-const W = path.join(__dirname, ".."), OUT = process.env.OUT || "/tmp", API = "http://localhost:8001/";
+const W = path.join(__dirname, "../docs"), OUT = process.env.OUT || "/tmp", API = "http://localhost:8001/";
 const db = (q) => execFileSync("psql", ["-h", "localhost", "-p", "5544", "-U", "postgres", "-Atc", q]).toString().trim();
 const T = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html" };
 http.createServer((q, r) => { let p = q.url.split("?")[0]; if (p === "/") p = "/index.html"; if (p === "/config.js") { r.setHeader("content-type", T[".js"]); return r.end(`window.API="${API}"`); }

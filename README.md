@@ -2,7 +2,7 @@
 
 صفحة ويب لتسجيل الحضور والانصراف. الموظف يصوّر الكود اللي في المكان بكاميرا الموبايل، ويأكد ببصمة موبايله.
 
-- الصفحات في أول الريبو، وبتتنشر من GitHub Pages على hr.thefandom.co. `index.html` للموظف والمدير، و`kiosk.html` لشاشة المكان. ملفات عادية من غير build، وعنوان السيرفر في `config.js`.
+- `docs/` الصفحات، وبتتنشر من GitHub Pages على hr.thefandom.co. `index.html` للموظف والمدير، و`kiosk.html` لشاشة المكان. ملفات عادية من غير build، وعنوان السيرفر في `config.js`.
 - `supabase/functions/api/` السيرفر (Edge Function اسمها `api`، ومن غير verify_jwt لأنها بتتأكد من الدخول بنفسها).
 - `supabase/functions/api/calc.ts` حساب التأخير والخروج والغياب.
 - `supabase/migrations/` الداتا بيز.
