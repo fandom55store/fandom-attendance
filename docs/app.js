@@ -14,12 +14,13 @@ async function passkey(fn, options) {
   catch (e) {
     if (e.name === "InvalidStateError") throw new Error("الموبايل ده متسجل قبل كده.");
     if (e.name === "NotAllowedError" || e.name === "AbortError") throw new Error(fn === startRegistration
-      ? "النافذة اتقفلت قبل ما التسجيل يخلص. دوس «سجّل بصمتك» تاني، ولما الموبايل يسألك وافق وحط صباعك."
+      ? "النافذة اتقفلت قبل ما التسجيل يخلص. دوس الزرار تاني، ولما الجهاز يسألك وافق وكمّل."
       : "البصمة ما كملتش. لو ظهرتلك نافذة فيها اسمك، دوس تاني ووافق وحط صباعك. لو اسمك ما ظهرش، يبقى الموبايل أو المتصفح ده مش متسجل، ومحتاج لينك تسجيل جديد من المدير.");
     throw new Error("الموبايل ما قدرش يفتح البصمة. اتأكد إن قفل الشاشة بالبصمة أو الوش شغال، وافتح الصفحة من Chrome أو Safari.");
   }
 }
-const HOW = '<p class="m">هتظهرلك نافذة من موبايلك نفسه. وافق عليها، وحط صباعك على المكان اللي بتفتح بيه الموبايل.</p>';
+const PHONE = /Android|iPhone|iPad|Mobile/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const HOW = `<p class="m">${PHONE ? "هتظهرلك نافذة من موبايلك نفسه. وافق عليها، وحط صباعك على المكان اللي بتفتح بيه الموبايل." : "هتظهرلك نافذة من الكمبيوتر نفسه. وافق عليها، واكتب رقم الـ PIN اللي بتفتح بيه الكمبيوتر أو حط بصمتك."}</p>`;
 const ready = () => S.prep && Date.now() - S.prep.at < 110000;
 async function prepare() { S.prep = { ...(await api("punch.start", { qr: S.qr || undefined })), at: Date.now() }; }
 async function punch(action) {
@@ -110,7 +111,7 @@ const V = {
     draw: (d) => `<h2>الموظفين</h2><div class="box">${d.staff.map((e) => `<div class="row"><div><b>${esc(e.name)}</b> ${e.active ? "" : "<small>(متوقف)</small>"}<br><small>${e.role === "manager" ? "مدير، " : ""}${e.remote ? "بيشتغل من البيت كمان، " : ""}${e.leave == null ? "" : `إجازات ${e.leaveUsed} من ${e.leave}، `}${e.phones ? "موبايله متسجل" : "موبايله لسه مش متسجل"}</small>${e.shared ? `<br><small class="late">نفس الموبايل متسجل لـ ${esc(e.shared)}</small>` : ""}</div><span class="act">${e.active ? `<button data-inv="${e.id}">لينك التسجيل</button>` : ""}<button data-staff="${e.id}">تعديل</button></span></div>`).join("")}<div class="row"><button data-staff="0">ضيف موظف</button></div></div>
       <h2>الشيفتات</h2><div class="box">${d.shifts.map((s) => `<div class="row"><div><b>${esc(s.name)}</b><br><small>${clockStr(s.start)} لـ ${clockStr(s.end)}، سماح ${s.grace} د، خروج شخصي لحد ${s.brk} د<br>الراحة: ${WD.filter((_, i) => !s.days.includes(i)).join("، ") || "مفيش"}</small></div><button data-shift="${s.id}">تعديل</button></div>`).join("")}<div class="row"><button data-shift="0">ضيف شيفت</button></div></div>
       <h2>الإجازات</h2><div class="box"><form class="filters" data-form="off"><label>لمين${sel("employee", "", "الكل (إجازة رسمية)")}</label><label>النوع<select name="kind"><option value="leave">بمرتب</option><option value="unpaid">من غير مرتب</option></select></label><label>من<input type="date" name="from" required></label><label>لـ<input type="date" name="to"></label><label>ملاحظة<input name="note" maxlength="200"></label><button class="go">ضيف إجازة</button></form>${d.off.map((o) => `<div class="row"><span>${dayName(o.day)}: ${esc(o.name || "الكل")} <small>${o.kind === "unpaid" ? "من غير مرتب " : ""}${esc(o.note)}</small></span><button data-offdel="${o.id}">شيل</button></div>`).join("")}</div>
-      <h2>شاشة المكان</h2><div class="box">${d.kiosks.map((k) => `<div class="row"><div><b>${esc(k.name)}</b><br><small>${k.live ? "شغالة دلوقتي" : k.paired ? "مقفولة أو مفيش نت" : "مستنية التشغيل"}</small></div><span class="act"><button data-kiosk="${k.id}">لينك جديد</button><button data-koff="${k.id}">وقّفها</button></span></div>`).join("")}<form class="filters" data-form="kiosk"><label>اسم المكان<input name="name" required maxlength="40"></label><button>ضيف شاشة</button></form></div>`,
+      <h2>شاشة المكان</h2><p class="m">دي شاشة الكود اللي الموظفين بيصوّروه. لو عايز تفتح صفحة المدير على كمبيوتر، استخدم «لينك التسجيل» اللي جنب اسمك فوق.</p><div class="box">${d.kiosks.map((k) => `<div class="row"><div><b>${esc(k.name)}</b><br><small>${k.live ? "شغالة دلوقتي" : k.paired ? "مقفولة أو مفيش نت" : "مستنية التشغيل"}</small></div><span class="act"><button data-kiosk="${k.id}">لينك جديد</button><button data-koff="${k.id}">وقّفها</button></span></div>`).join("")}<form class="filters" data-form="kiosk"><label>اسم المكان<input name="name" required maxlength="40"></label><button>ضيف شاشة</button></form></div>`,
   },
 };
 const TABS = () => [...(S.me.tracked || S.me.role !== "manager" ? [["me", "بصمتي"]] : []), ["today", "النهارده"], ["hist", "السجل"], ["month", "الشهر"], ["pay", "المرتبات"], ["adv", "السلف"], ["req", `الطلبات${S.me.pending ? ` (${S.me.pending})` : ""}`], ["set", "الإعدادات"]];
@@ -143,7 +144,7 @@ function saveCsv(name, rows) {
 
 // ---------- الرسم ----------
 function draw() {
-  if (S.join) return app(`<div class="c box"><h1>أهلًا ${esc(S.join.name)}</h1><p class="m">هتسجل بصمة الموبايل ده مرة واحدة بس، وبعدها تستخدمها كل يوم.</p><button class="go punch" data-a="join">${FP}سجّل بصمتك</button>${HOW}<p class="m">بصمتك بتفضل على موبايلك ومش بتتبعت لينا.</p></div>`, true);
+  if (S.join) return app(`<div class="c box"><h1>أهلًا ${esc(S.join.name)}</h1><p class="m">هتسجل ${PHONE ? "بصمة الموبايل ده" : "الكمبيوتر ده"} مرة واحدة بس، وبعدها تدخل منه على طول.</p><button class="go punch" data-a="join">${FP}${PHONE ? "سجّل بصمتك" : "سجّل الكمبيوتر"}</button>${HOW}<p class="m">بصمتك بتفضل على جهازك ومش بتتبعت لينا.</p></div>`, true);
   if (S.ticket) return app(`<div class="c box"><h1>أهلًا ${esc(S.ticket.name)}</h1><p class="m">${STATE[S.ticket.state]}</p>${buttons(S.ticket.state)}</div>`, true);
   if (!S.me) return app(S.qr ? `<div class="c box"><h1>تسجيل الحضور</h1><button class="go punch" data-p="">${FP}حط بصمتك</button>${HOW}</div>` : `<div class="c box"><h1>البصمة</h1><p class="m">عشان تسجل حضورك، صوّر الكود اللي في المكان بكاميرا موبايلك.</p><button class="go punch" data-a="login">${FP}ادخل ببصمتك</button>${HOW}<p class="m">أول مرة؟ اطلب من المدير لينك التسجيل.</p></div>`, true);
   const man = S.me.role === "manager", head = `<div class="top"><h1>أهلًا ${esc(S.me.name)}</h1><button data-a="out">خروج</button></div>`;
