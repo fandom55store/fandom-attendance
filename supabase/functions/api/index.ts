@@ -1,6 +1,7 @@
 import postgres from "postgres";
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
 import { summarizeDay, totals, type Period } from "./calc.ts";
+import { ADVANCE_LIMIT, payslip, splitAdvance, type Advance, type Item, type Review, type Slip } from "./pay.ts";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 3, idle_timeout: 20 });
 const TZ = "Africa/Cairo", SLOT = 20, SLOT_LIFE = 45;
@@ -136,14 +137,14 @@ async function punch(e: Emp, action: unknown, kiosk: number | null) {
 }
 
 type Day = { date: string } & ReturnType<typeof summarizeDay> & { periods: Period[] };
-async function days(from: string, to: string, employee: number | null) {
-  const [clock] = await sql`select (now() at time zone ${TZ})::date::text as today, floor(extract(epoch from (now() at time zone ${TZ})::time) / 60)::int as now`;
-  const mins = (c: string) => sql`floor(extract(epoch from (${sql(c)} at time zone ${TZ}) - a.work_date::timestamp) / 60)::int`;
-  const rows = await sql`select a.employee_id::int as e, a.work_date::text as d, a.shift_id::int as s, ${mins("check_in")} as i, ${mins("check_out")} as o, a.out_kind as k, a.in_remote as ir, a.out_remote as "or", a.edited as ed
+async function days(from: string, to: string, employee: number | null, q: Q = sql) {
+  const [clock] = await q`select (now() at time zone ${TZ})::date::text as today, floor(extract(epoch from (now() at time zone ${TZ})::time) / 60)::int as now`;
+  const mins = (c: string) => q`floor(extract(epoch from (${q(c)} at time zone ${TZ}) - a.work_date::timestamp) / 60)::int`;
+  const rows: Q[] = await q`select a.employee_id::int as e, a.work_date::text as d, a.shift_id::int as s, ${mins("check_in")} as i, ${mins("check_out")} as o, a.out_kind as k, a.in_remote as ir, a.out_remote as "or", a.edited as ed
     from public.attendance a where a.work_date between ${from} and ${to} and (${employee}::bigint is null or a.employee_id = ${employee}) order by coalesce(a.check_in, a.check_out)`;
-  const shifts = new Map((await sql`select id::int, floor(extract(epoch from start_time) / 60)::int as start, floor(extract(epoch from end_time) / 60)::int as "end", grace_minutes as grace, break_minutes as brk, work_days from public.shifts`).map((s) => [s.id, s]));
-  const off = await sql`select employee_id::int as e, day::text as d, kind from public.days_off where day between ${from} and ${to}`;
-  const staff = await sql`select id::int, name, shift_id::int as s, started_on::text as started, active, tracked from public.employees
+  const shifts = new Map<number, Q>((await q`select id::int, floor(extract(epoch from start_time) / 60)::int as start, floor(extract(epoch from end_time) / 60)::int as "end", grace_minutes as grace, break_minutes as brk, work_days from public.shifts`).map((s: Q) => [s.id, s]));
+  const off: Q[] = await q`select employee_id::int as e, day::text as d, kind from public.days_off where day between ${from} and ${to}`;
+  const staff: Q[] = await q`select id::int, name, shift_id::int as s, started_on::text as started, active, tracked from public.employees
     where (${employee}::bigint is null or id = ${employee}) and (active or exists (select 1 from public.attendance a where a.employee_id = employees.id and a.work_date between ${from} and ${to})) order by id`;
   const byDay = Map.groupBy(rows, (r) => r.e + "|" + r.d);
   const offs = new Map(off.map((o) => [(o.e ?? "all") + "|" + o.d, o.kind]));
@@ -156,7 +157,8 @@ async function days(from: string, to: string, employee: number | null) {
       list.push({ date: d, periods, ...summarizeDay({ periods, shift: shift as never, workday: !!shift?.work_days.includes(weekday(d)), off: offs.get(e.id + "|" + d) ?? offs.get("all|" + d) ?? null,
         isToday, now: clock.now, counted: e.tracked && e.active && !!e.started && (d > e.started || (isToday && d === e.started)) }) });
     }
-    return { id: e.id as number, name: e.name as string, tracked: e.tracked as boolean, days: list };
+    const s = shifts.get(e.s);
+    return { id: e.id as number, name: e.name as string, tracked: e.tracked as boolean, dayMinutes: (s ? s.end - s.start : 480) as number, days: list };
   }) };
 }
 const monthRange = (v: unknown) => {
@@ -165,7 +167,64 @@ const monthRange = (v: unknown) => {
   return [m + "-01", new Date(Date.UTC(y, n, 0)).toISOString().slice(0, 10)] as const;
 };
 
+// ---------- المرتبات ----------
+// كل تعديل بيأثر على مرتب بياخد القفل ده الأول، عشان ما يحصلش تعديل في نص التقفيل
+const payLock = (q: Q) => q`select pg_advisory_xact_lock(7280)`;
+async function openMonths(q: Q, from: string, to = from) {
+  await payLock(q);
+  const [c] = await q`select to_char(month, 'MM/YYYY') as m from public.payroll_months where month between date_trunc('month', ${from}::date)::date and ${to}::date order by month limit 1`;
+  if (c) bad(`شهر ${c.m} اتقفل. أي فرق ينزل على الشهر الجديد.`);
+}
+const METHODS = ["cash", "instapay", "vodafone", "bank"];
+const method = (v: unknown) => METHODS.includes(String(v)) ? String(v) : bad("اختار طريقة الدفع.");
+const money = (v: unknown, name: string, lo = 1) => int(v, lo, 1_000_000, name);
+const opt = <T>(v: unknown, f: (v: unknown) => T) => (v == null || v === "" ? null : f(v));
+type Adv = Advance & { employee: number; name: string; active: boolean; day: string; amount: number; method: string; note: string; paid: { amount: number; day: string; month: string | null }[] };
+const advances = (q: Q, employee: number | null): Promise<Adv[]> => q`select a.id::int, a.employee_id::int as employee, e.name, e.active, a.day::text, a.amount, a.installment, to_char(a.start_month, 'YYYY-MM') as start, a.method, a.note,
+  (a.amount - coalesce(sum(p.amount), 0))::int as left, coalesce(json_agg(json_build_object('amount', p.amount, 'day', p.day, 'month', to_char(p.month, 'YYYY-MM')) order by p.id) filter (where p.id is not null), '[]') as paid
+  from public.advances a join public.employees e on e.id = a.employee_id left join public.advance_payments p on p.advance_id = a.id
+  where ${employee}::bigint is null or a.employee_id = ${employee} group by a.id, e.id order by a.day, a.id`;
+
+async function payroll(v: unknown, q: Q = sql) {
+  const [from, to] = monthRange(v), month = from.slice(0, 7);
+  const [info] = await q`select (now() at time zone ${TZ})::date > ${to}::date as ended, (select to_char(closed_at at time zone ${TZ}, 'YYYY-MM-DD') from public.payroll_months where month = ${from}::date) as closed,
+    exists (select 1 from public.payroll_months where month > ${from}::date) as later,
+    (select to_char(${from}::date - 1, 'YYYY-MM') where exists (select 1 from public.salaries where from_month < ${from}::date) and not exists (select 1 from public.payroll_months where month = (${from}::date - interval '1 month')::date)) as prev`;
+  const adv = await advances(q, null), inMonth = (d: string) => d >= from && d <= to;
+  const flow = { given: adv.filter((a) => inMonth(a.day)).map((a) => ({ name: a.name, amount: a.amount, method: a.method })),
+    returned: adv.flatMap((a) => a.paid.filter((p) => !p.month && inMonth(p.day)).map((p) => ({ name: a.name, amount: p.amount }))) };
+  if (info.closed) {
+    const staff: { id: number; name: string; slip: Slip; paid: string | null; paidOn: string | null }[] = await q`select p.employee_id::int as id, e.name, p.data as slip, p.paid_method as paid, to_char(p.paid_at at time zone ${TZ}, 'YYYY-MM-DD') as "paidOn"
+      from public.payslips p join public.employees e on e.id = p.employee_id where p.month = ${from}::date order by e.id`;
+    return { month, closed: info.closed as string, ended: true, prev: info.prev as string | null, canOpen: !info.later && !staff.some((s) => s.paid), staff, flow, net: staff.reduce((t, s) => t + s.slip.net, 0), issues: null };
+  }
+  const r = await days(from, to, null, q);
+  const pay = new Map<number, number>((await q`select distinct on (employee_id) employee_id::int as e, amount from public.salaries where from_month <= ${from}::date order by employee_id, from_month desc`).map((s: Q) => [s.e, s.amount]));
+  const items: (Item & { e: number })[] = await q`select id::int, employee_id::int as e, kind, amount, reason from public.pay_items where month = ${from}::date order by id`;
+  const reviews = new Map<number, Review>((await q`select employee_id::int as e, paid_days as days, minutes, absent_days::float as absent, ot_minutes as ot, ot_percent as pct, advance, note from public.pay_reviews where month = ${from}::date`).map((x: Q) => [x.e, x]));
+  const all = r.staff.filter((e) => pay.has(e.id) || e.tracked), staff = all.filter((e) => pay.has(e.id)).map((e) => {
+    const t = totals(e.days);
+    return { id: e.id, name: e.name, paid: null, paidOn: null, present: t.present, slip: payslip({ month, salary: pay.get(e.id)!, dayMinutes: e.dayMinutes, minutes: t.deduct, absent: t.absent, unpaid: t.unpaid, extra: t.extra,
+      items: items.filter((i) => i.e === e.id).map(({ id, kind, amount, reason }) => ({ id, kind, amount, reason })), advances: adv.filter((a) => a.employee === e.id && a.left > 0), review: reviews.get(e.id) ?? null }) };
+  });
+  const issues = {
+    pending: (await q`select count(*)::int as n from public.correction_requests where status = 'pending' and work_date between ${from}::date and ${to}::date`)[0].n as number,
+    missing: all.flatMap((e) => e.days.filter((d) => d.missing).map((d) => ({ id: e.id, name: e.name, date: d.date }))),
+    noSalary: all.filter((e) => !pay.has(e.id)).map((e) => ({ id: e.id, name: e.name })),
+    negative: staff.filter((e) => e.slip.net < 0).map((e) => ({ id: e.id, name: e.name })),
+  };
+  return { month, closed: null, ended: info.ended as boolean, prev: info.prev as string | null, canOpen: false, staff, flow, net: staff.reduce((t, s) => t + s.slip.net, 0), issues };
+}
+// اللي الموظف بيشوفه عن نفسه: الشهور المقفولة والسلف والإجازات
+const leaveUsed = (q: Q, column: string) => q`(select count(*)::int from public.days_off d where d.employee_id = ${q(column)} and d.kind = 'leave' and date_trunc('year', d.day) = date_trunc('year', (now() at time zone ${TZ})::date))`;
+async function ownPay(employee: number) {
+  const [leave] = await sql`select e.leave_days as total, ${leaveUsed(sql, "e.id")} as used from public.employees e where e.id = ${employee}`;
+  return { leave, advances: (await advances(sql, employee)).filter((a) => a.left > 0).map(({ day, amount, left, installment, start }) => ({ day, amount, left, installment, start })),
+    slips: await sql`select to_char(month, 'YYYY-MM') as month, data as slip, paid_method as paid from public.payslips where employee_id = ${employee} order by month desc limit 12` };
+}
+
 async function applyRequest(q: Q, r: Q, by: number) {
+  await openMonths(q, r.d);
   const rows = await q`select id::int, check_in, check_out from public.attendance where employee_id = ${r.employee_id} and work_date = ${r.d}::date order by coalesce(check_in, check_out) for update`;
   const isIn = r.kind === "check_in", row = isIn ? rows[0] : rows[rows.length - 1];
   const old = row ? (isIn ? row.check_in : row.check_out) : null;
@@ -183,6 +242,7 @@ async function createRequest(q: Q, employee: number, b: Record<string, unknown>)
   const [ok] = await q`select (${d}::date + ${t}::time) at time zone ${TZ} as at, (${d}::date + ${t}::time) at time zone ${TZ} <= now() as past, ${d}::date >= (now() at time zone ${TZ})::date - 62 as recent`;
   if (!ok.past) bad("الوقت ده لسه ما جاش.");
   if (!ok.recent) bad("اليوم ده قديم أوي.");
+  await openMonths(q, d);
   try {
     const [r] = await q`insert into public.correction_requests (employee_id, work_date, kind, requested_time, reason) values (${employee}, ${d}, ${kind}, ${ok.at}, ${why}) returning *, work_date::text as d`;
     return r;
@@ -246,9 +306,9 @@ const ops: Record<string, (b: any) => Promise<unknown>> = {
     const r = await days(today.slice(0, 7) + "-01", today, e.id), mine = r.staff[0].days;
     const [shift] = await sql`select to_char(start_time, 'HH24:MI') as start, to_char(end_time, 'HH24:MI') as "end", grace_minutes as grace, break_minutes as brk from public.shifts where id = ${e.shift_id}`;
     const pending = e.role === "manager" ? (await sql`select count(*)::int as n from public.correction_requests where status = 'pending'`)[0].n : 0;
-    return { name: e.name, role: e.role, tracked: e.tracked, remote: e.can_remote, shift, state: (await state(sql, e.id)).state, today: r.today, now: r.now, days: mine, totals: totals(mine), requests: await requests(e.id), pending };
+    return { name: e.name, role: e.role, tracked: e.tracked, remote: e.can_remote, shift, state: (await state(sql, e.id)).state, today: r.today, now: r.now, days: mine, totals: totals(mine), requests: await requests(e.id), pending, pay: await ownPay(e.id) };
   },
-  async "request.create"(b) { const e = await session(b.token); await createRequest(sql, e.id, b); return {}; },
+  async "request.create"(b) { const e = await session(b.token); await sql.begin((q: Q) => createRequest(q, e.id, b)); return {}; },
 
   // ---------- المدير ----------
   async "m.days"(b) {
@@ -278,7 +338,7 @@ const ops: Record<string, (b: any) => Promise<unknown>> = {
   async "m.setup"(b) {
     await manager(b.token);
     return {
-      staff: await sql`select e.id::int, e.name, e.role, e.shift_id::int as shift, e.can_remote as remote, e.tracked, e.active, count(p.id)::int as phones,
+      staff: await sql`select e.id::int, e.name, e.role, e.shift_id::int as shift, e.can_remote as remote, e.tracked, e.active, e.leave_days as leave, ${leaveUsed(sql, "e.id")} as "leaveUsed", count(p.id)::int as phones,
         (select string_agg(distinct o.name, '، ') from private.passkeys a join private.passkeys c on c.device_id = a.device_id and c.employee_id <> a.employee_id join public.employees o on o.id = c.employee_id where a.employee_id = e.id) as shared
         from public.employees e left join private.passkeys p on p.employee_id = e.id group by e.id order by e.active desc, e.id`,
       shifts: await sql`select id::int, name, to_char(start_time, 'HH24:MI') as start, to_char(end_time, 'HH24:MI') as "end", grace_minutes as grace, break_minutes as brk, work_days as days from public.shifts where active order by id`,
@@ -287,7 +347,7 @@ const ops: Record<string, (b: any) => Promise<unknown>> = {
     };
   },
   async "m.staff"(b) {
-    const m = await manager(b.token), v = { name: str(b.name, 60, "الاسم"), role: b.role === "manager" ? "manager" : "employee", shift_id: b.shift ? id(b.shift) : null, can_remote: b.remote === true, tracked: b.tracked === true, active: b.active !== false };
+    const m = await manager(b.token), v = { name: str(b.name, 60, "الاسم"), role: b.role === "manager" ? "manager" : "employee", shift_id: b.shift ? id(b.shift) : null, can_remote: b.remote === true, tracked: b.tracked === true, active: b.active !== false, leave_days: opt(b.leave, (x) => int(x, 0, 90, "رصيد الإجازات")) };
     if (v.tracked && !v.shift_id) bad("اختار الشيفت.");
     if (!b.id) { await sql`insert into public.employees ${sql(v)}`; return {}; }
     if (id(b.id) === m.id && (v.role !== "manager" || !v.active)) bad("مينفعش توقف نفسك أو تشيل صلاحيتك.");
@@ -317,16 +377,144 @@ const ops: Record<string, (b: any) => Promise<unknown>> = {
     await manager(b.token);
     const from = day(b.from), to = day(b.to || b.from), n = (+new Date(to) - +new Date(from)) / 864e5, e = b.employee ? id(b.employee) : null;
     if (n < 0 || n > 60) bad("راجع تاريخ الإجازة.");
-    await sql`insert into public.days_off (employee_id, day, kind, note) select ${e}::bigint, g::date, ${e ? "leave" : "holiday"}, ${String(b.note ?? "").slice(0, 200)} from generate_series(${from}::date, ${to}::date, interval '1 day') g on conflict do nothing`;
+    const kind = !e ? "holiday" : b.kind === "unpaid" ? "unpaid" : "leave";
+    // يوم الراحة أو الإجازة الرسمية ما بيتحسبش من إجازة الموظف
+    const added = await sql.begin(async (q: Q) => {
+      await openMonths(q, from, to);
+      return await q`insert into public.days_off (employee_id, day, kind, note) select ${e}::bigint, g::date, ${kind}, ${String(b.note ?? "").slice(0, 200)} from generate_series(${from}::date, ${to}::date, interval '1 day') g
+        where ${e}::bigint is null or (not exists (select 1 from public.employees x join public.shifts s on s.id = x.shift_id where x.id = ${e} and not (extract(dow from g)::smallint = any (s.work_days)))
+          and not exists (select 1 from public.days_off h where h.employee_id is null and h.day = g::date)) on conflict do nothing returning 1`;
+    });
+    if (!added.length) bad("الأيام دي راحة أو متسجل لها إجازة قبل كده.");
     return {};
   },
-  async "m.off.del"(b) { await manager(b.token); await sql`delete from public.days_off where id = ${id(b.id)}`; return {}; },
+  async "m.off.del"(b) { await manager(b.token);
+    await sql.begin(async (q: Q) => { const [d] = await q`delete from public.days_off where id = ${id(b.id)} returning day::text`; if (d) await openMonths(q, d.day); });
+    return {};
+  },
   async "m.kiosk"(b) {
     await manager(b.token);
     const k = b.id ? id(b.id) : (await sql`insert into private.kiosks (name) values (${str(b.name, 40, "اسم المكان")}) returning id::int`)[0].id;
     return { code: await newInvite({ kiosk: k }) };
   },
   async "m.kiosk.off"(b) { await manager(b.token); await sql`update private.kiosks set active = false, token_hash = null where id = ${id(b.id)}`; return {}; },
+
+  // ---------- المرتبات والسلف ----------
+  async "m.pay"(b) { await manager(b.token); return await payroll(b.month); },
+  async "m.salary"(b) {
+    const m = await manager(b.token), e = id(b.employee), [from] = monthRange(b.month), amount = money(b.amount, "المرتب", 0);
+    await sql.begin(async (q: Q) => { await openMonths(q, from); await q`insert into public.salaries (employee_id, from_month, amount, set_by) values (${e}, ${from}, ${amount}, ${m.id}) on conflict (employee_id, from_month) do update set amount = excluded.amount, set_by = excluded.set_by, created_at = now()`; });
+    return {};
+  },
+  async "m.item"(b) {
+    const m = await manager(b.token), e = id(b.employee), [from] = monthRange(b.month), amount = money(b.amount, "المبلغ"), reason = str(b.reason, 200, "السبب");
+    const kind = ["bonus", "penalty", "deduction"].includes(b.kind) ? b.kind : bad("اختار النوع.");
+    await sql.begin(async (q: Q) => { await openMonths(q, from); await q`insert into public.pay_items (employee_id, month, kind, amount, reason, created_by) values (${e}, ${from}, ${kind}, ${amount}, ${reason}, ${m.id})`; });
+    return {};
+  },
+  async "m.item.del"(b) {
+    await manager(b.token);
+    await sql.begin(async (q: Q) => { const [d] = await q`delete from public.pay_items where id = ${id(b.id)} returning month::text`; if (d) await openMonths(q, d.month); });
+    return {};
+  },
+  async "m.review"(b) {
+    const m = await manager(b.token), e = id(b.employee), [from] = monthRange(b.month);
+    const absent = opt(b.absent, (x) => { const n = Number(x); return n >= 0 && n <= 31 && Number.isInteger(n * 2) ? n : bad("راجع خانة أيام الغياب"); });
+    const v = { paid_days: opt(b.days, (x) => int(x, 0, 30, "أيام المرتب")), minutes: opt(b.minutes, (x) => int(x, 0, 20000, "دقايق التأخير")), absent_days: absent, ot_minutes: opt(b.ot, (x) => int(x, 0, 20000, "الإضافي")),
+      ot_percent: opt(b.pct, (x) => int(x, 0, 200, "نسبة الإضافي")), advance: opt(b.advance, (x) => money(x, "قسط السلفة", 0)), note: String(b.note ?? "").trim().slice(0, 200) };
+    await sql.begin(async (q: Q) => {
+      await openMonths(q, from);
+      if (v.advance != null && v.advance > (await advances(q, e)).reduce((t, a) => t + a.left, 0)) bad("القسط أكبر من اللي باقي عليه.");
+      await q`delete from public.pay_reviews where employee_id = ${e} and month = ${from}`;
+      if (v.note || Object.entries(v).some(([k, x]) => k !== "note" && x != null)) await q`insert into public.pay_reviews ${q({ employee_id: e, month: from, updated_by: m.id, ...v })}`;
+    });
+    return {};
+  },
+  async "m.close"(b) {
+    const m = await manager(b.token), [from] = monthRange(b.month);
+    await sql.begin(async (q: Q) => {
+      await payLock(q);
+      const p = await payroll(b.month, q), x = p.issues;
+      if (!x) return bad("الشهر ده مقفول قبل كده.");
+      if (!p.ended) bad("الشهر لسه ما خلصش. بيتقفل من أول يوم في الشهر اللي بعده.");
+      if (x.pending || x.missing.length || x.noSalary.length || x.negative.length) bad("فيه حاجات لازم تخلص قبل التقفيل. هتلاقيها فوق في الصفحة.");
+      if (!p.staff.length) bad("مفيش مرتبات متسجلة.");
+      if (p.net !== Number(b.net)) bad("الأرقام اتغيرت من ساعة ما فتحت الصفحة. راجعها واقفل تاني.");
+      await q`insert into public.payroll_months (month, closed_by) values (${from}, ${m.id})`;
+      const adv = await advances(q, null);
+      for (const e of p.staff) {
+        await q`insert into public.payslips (month, employee_id, net, data) values (${from}, ${e.id}, ${e.slip.net}, ${q.json(e.slip)})`;
+        for (const a of splitAdvance(adv.filter((a) => a.employee === e.id && a.left > 0), p.month, e.slip.advance))
+          await q`insert into public.advance_payments (advance_id, amount, day, month, created_by) values (${a.id}, ${a.amount}, (now() at time zone ${TZ})::date, ${from}, ${m.id})`;
+      }
+    });
+    return {};
+  },
+  // الفتح تاني مسموح لآخر شهر مقفول بس، ولو مفيش حد قبض
+  async "m.reopen"(b) {
+    await manager(b.token);
+    await sql.begin(async (q: Q) => {
+      await payLock(q);
+      if (!(await payroll(b.month, q)).canOpen) bad("مينفعش يتفتح تاني: فيه حد قبض، أو فيه شهر بعده اتقفل.");
+      await q`delete from public.payroll_months where month = ${monthRange(b.month)[0]}`;
+    });
+    return {};
+  },
+  async "m.paid"(b) {
+    const m = await manager(b.token), [from] = monthRange(b.month), how = opt(b.method, method);
+    await sql.begin(async (q: Q) => {
+      await payLock(q);
+      const r = await q`update public.payslips set paid_method = ${how}, paid_at = ${how ? q`now()` : null}, paid_by = ${how ? m.id : null} where month = ${from} and employee_id = ${id(b.employee)} returning 1`;
+      if (!r.length) bad("اقفل الشهر الأول.");
+    });
+    return {};
+  },
+  async "m.adv"(b) { await manager(b.token); return { list: await advances(sql, null) }; },
+  async "m.adv.add"(b) {
+    const m = await manager(b.token), e = id(b.employee), d = day(b.day), amount = money(b.amount, "المبلغ"), installment = opt(b.installment, (x) => money(x, "القسط")) ?? amount, [start] = monthRange(b.start);
+    if (installment > amount) bad("القسط أكبر من السلفة.");
+    return await sql.begin(async (q: Q) => {
+      await openMonths(q, start);
+      const [ok] = await q`select ${d}::date <= (now() at time zone ${TZ})::date as past`;
+      if (!ok.past) bad("تاريخ السلفة لسه ما جاش.");
+      if (start < d.slice(0, 7) + "-01") bad("الخصم لازم يبدأ من شهر السلفة أو بعده.");
+      await q`insert into public.advances (employee_id, day, amount, installment, start_month, method, note, created_by) values (${e}, ${d}, ${amount}, ${installment}, ${start}, ${method(b.method)}, ${String(b.note ?? "").trim().slice(0, 200)}, ${m.id})`;
+      const [s] = await q`select amount from public.salaries where employee_id = ${e} and from_month <= ${start} order by from_month desc limit 1`;
+      return { over: !!s && installment > s.amount * ADVANCE_LIMIT };
+    });
+  },
+  async "m.adv.edit"(b) {
+    await manager(b.token);
+    const n = money(b.installment, "القسط"), [start] = monthRange(b.start);
+    await sql.begin(async (q: Q) => {
+      await openMonths(q, start);
+      const [a] = await q`select amount, day::text from public.advances where id = ${id(b.id)}`;
+      if (!a) bad("السلفة دي مش موجودة.");
+      if (n > a.amount) bad("القسط أكبر من السلفة.");
+      if (start < a.day.slice(0, 7) + "-01") bad("الخصم لازم يبدأ من شهر السلفة أو بعده.");
+      await q`update public.advances set installment = ${n}, start_month = ${start} where id = ${b.id}`;
+    });
+    return {};
+  },
+  async "m.adv.pay"(b) {
+    const m = await manager(b.token), a = id(b.id), n = money(b.amount, "المبلغ");
+    await sql.begin(async (q: Q) => {
+      await payLock(q);
+      const x = (await advances(q, null)).find((x) => x.id === a) ?? bad("السلفة دي مش موجودة.");
+      if (n > x.left) bad("المبلغ أكبر من الباقي.");
+      await q`insert into public.advance_payments (advance_id, amount, day, created_by) values (${a}, ${n}, (now() at time zone ${TZ})::date, ${m.id})`;
+    });
+    return {};
+  },
+  async "m.adv.del"(b) {
+    await manager(b.token);
+    await sql.begin(async (q: Q) => {
+      await payLock(q);
+      const r = await q`delete from public.advances a where id = ${id(b.id)} and not exists (select 1 from public.advance_payments p where p.advance_id = a.id) returning 1`;
+      if (!r.length) bad("السلفة دي اتسدد منها، فمينفعش تتشال.");
+    });
+    return {};
+  },
 
   // ---------- شاشة المكان ----------
   async "kiosk.pair"(b) {

@@ -1,7 +1,7 @@
 // حساب اليوم. كل الأوقات دقايق من نص الليل بتوقيت القاهرة.
 export type Period = { i: number | null; o: number | null; k: "end" | "break" | "errand" | null; ir?: boolean; or?: boolean; ed?: boolean };
 export type Shift = { start: number; end: number; grace: number; brk: number };
-export type DayInput = { periods: Period[]; shift: Shift | null; workday: boolean; off: "leave" | "holiday" | null; isToday: boolean; now: number; counted: boolean };
+export type DayInput = { periods: Period[]; shift: Shift | null; workday: boolean; off: "leave" | "unpaid" | "holiday" | null; isToday: boolean; now: number; counted: boolean };
 export const EARLY_TOLERANCE = 5; // خروج قبل الميعاد بـ 5 دقايق أو أقل ما بيتحسبش
 export const EXTRA_MIN = 30; // الوقت الزيادة بيظهر من نص ساعة
 
@@ -45,11 +45,12 @@ export function summarizeDay(x: DayInput) {
 }
 
 export function totals(days: ReturnType<typeof summarizeDay>[]) {
-  const t = { present: 0, absent: 0, leave: 0, lateDays: 0, late: 0, over: 0, early: 0, deduct: 0, extra: 0, worked: 0, missing: 0 };
+  const t = { present: 0, absent: 0, leave: 0, unpaid: 0, lateDays: 0, late: 0, over: 0, early: 0, deduct: 0, extra: 0, worked: 0, missing: 0 };
   for (const d of days) {
     if (d.status === "present" || d.status === "late") t.present++;
     if (d.status === "absent") t.absent++;
     if (d.status === "leave") t.leave++;
+    if (d.status === "unpaid") t.unpaid++;
     if (d.status === "late") t.lateDays++;
     if (d.missing) t.missing++;
     for (const k of ["late", "over", "early", "deduct", "extra", "worked"] as const) t[k] += d[k];
