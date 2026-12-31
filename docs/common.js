@@ -11,6 +11,16 @@ async function api(op, body = {}) {
   return d;
 }
 const hashParam = (k) => new URLSearchParams(location.hash.slice(1)).get(k);
+// مكان الموبايل دلوقتي. بناخد أدق قراية في كام ثانية، والعداد بيبدأ بعد ما الموظف يدوس سماح
+const locate = () => new Promise((ok, no) => {
+  const g = navigator.geolocation; if (!g) return no(new Error("المتصفح ده مش بيدعم اللوكيشن. افتح الصفحة من Chrome أو Safari."));
+  let best = null, timer = 0;
+  const end = (e) => { g.clearWatch(w); clearTimeout(timer); best ? ok(best) : no(e); };
+  const w = g.watchPosition(({ coords: c }) => {
+    if (!best || c.accuracy < best.acc) best = { lat: c.latitude, lng: c.longitude, acc: c.accuracy };
+    if (best.acc <= 50) end(); else timer ||= setTimeout(end, 4000);
+  }, (e) => end(Object.assign(new Error(e.code === 1 ? "اللوكيشن مقفول للصفحة دي." : "الموبايل ما عرفش يحدد مكانك. شغّل اللوكيشن والواي فاي وجرب تاني."), { denied: e.code === 1 })), { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+});
 const clearHash = () => history.replaceState(null, "", location.pathname);
 const clock = (m) => (m == null ? "—" : `${Math.floor(m / 60) % 12 || 12}:${String(m % 60).padStart(2, "0")} ${m % 1440 < 720 ? "ص" : "م"}`);
 const clockStr = (s) => (s ? clock(+s.slice(0, 2) * 60 + +s.slice(3)) : "—");

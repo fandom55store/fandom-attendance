@@ -1,7 +1,7 @@
 const { startAuthentication, startRegistration } = SimpleWebAuthnBrowser;
 const FP = '<svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M10 17a16 16 0 0 1 28 0M8 27a16 16 0 0 1 32-3v6M14 36c2-4 2-7 2-11a8 8 0 0 1 16 0c0 6 0 9-2 14M24 25c0 7-1 12-4 17"/></svg>';
 const WD = ["الأحد", "الاتنين", "التلات", "الأربع", "الخميس", "الجمعة", "السبت"];
-const S = { me: null, tab: "", msg: null, qr: null, prep: null, ticket: null, join: null, data: null, f: {}, busy: false };
+const S = { me: null, tab: "", msg: null, qr: null, prep: null, ticket: null, join: null, retry: null, denied: false, data: null, f: {}, busy: false };
 let device = store.get("device"); if (!device) { device = crypto.randomUUID(); store.set("device", device); }
 const call = (op, b = {}) => api(op, { token: store.get("token"), ...b });
 const app = (h, slim) => { $("app").className = slim ? "slim" : ""; $("app").innerHTML = (S.msg ? `<p class="msg ${S.msg.bad ? "bad" : ""}" role="status">${esc(S.msg.t)}</p>` : "") + h; };
@@ -22,10 +22,15 @@ async function passkey(fn, options) {
 const PHONE = /Android|iPhone|iPad|Mobile/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 const HOW = `<p class="m">${PHONE ? "هتظهرلك نافذة من موبايلك نفسه. وافق عليها، وحط صباعك على المكان اللي بتفتح بيه الموبايل." : "هتظهرلك نافذة من الكمبيوتر نفسه. وافق عليها، واكتب رقم الـ PIN اللي بتفتح بيه الكمبيوتر أو حط بصمتك."}</p>`;
 const ready = () => S.prep && Date.now() - S.prep.at < 110000;
-async function prepare() { S.prep = { ...(await api("punch.start", { qr: S.qr || undefined })), at: Date.now() }; }
+const paper = (k) => !!k && k.startsWith("f.");
+async function prepare() {
+  let loc;
+  if (paper(S.qr)) { app('<div class="c box"><h1>بنتأكد إنك في المكان…</h1><p class="m">لو الموبايل سألك على اللوكيشن (الموقع)، دوس سماح.</p></div>', true); loc = await locate(); }
+  S.prep = { ...(await api("punch.start", { qr: S.qr || undefined, loc })), at: Date.now() };
+}
 async function punch(action) {
   if (S.ticket) { const t = S.ticket; S.ticket = null; return done((await api("punch.ticket", { ticket: t.ticket, action })).done); }
-  if (!ready()) { if (S.qr) { S.qr = S.prep = null; throw new Error("الوقت خلص. صوّر الكود تاني."); } await prepare(); }
+  if (!ready()) { if (S.qr && !paper(S.qr)) { S.qr = S.prep = null; throw new Error("الوقت خلص. صوّر الكود تاني."); } await prepare(); }
   const p = S.prep; S.prep = null;
   let response;
   try { response = await passkey(startAuthentication, p.options); } catch (e) { if (Date.now() - p.at < 110000) S.prep = p; throw e; }
@@ -65,7 +70,7 @@ function vMe() {
   const m = S.me, list = m.days.filter((d) => !["none", "off"].includes(d.status) || d.periods.length).reverse(), t = m.days.at(-1);
   const can = S.ticket || S.qr || m.remote;
   return `<div class="c box"><p class="m">${STATE[m.state]}${m.shift ? `<br>شيفتك من ${clockStr(m.shift.start)} لـ ${clockStr(m.shift.end)}` : ""}</p>
-    ${can ? buttons(m.state) + (S.qr || S.ticket ? "" : '<p class="m" style="margin-top:10px">هتتسجل «من البيت».</p>') : '<p style="margin-top:14px"><b>عشان تسجل، صوّر الكود اللي على الشاشة في المكان بكاميرا موبايلك.</b></p>'}
+    ${can ? buttons(m.state) + (S.qr || S.ticket ? "" : '<p class="m" style="margin-top:10px">هتتسجل «من البيت».</p>') : '<p style="margin-top:14px"><b>عشان تسجل، صوّر الكود اللي في المكان بكاميرا موبايلك.</b></p>'}
     ${t?.periods.length ? `<div style="margin-top:14px;text-align:start">${t.periods.map((p) => `<div class="row"><span>دخول <b>${clock(p.i)}</b></span><span>${p.o == null ? "" : `${KIND[p.k]} <b>${clock(p.o)}</b>`}</span></div>`).join("")}</div>` : ""}</div>
     <h2>الشهر ده</h2>${sum(m.totals)}
     <div class="box scroll"><table><thead><tr><th>اليوم</th><th>دخول</th><th>انصراف</th><th>الحالة</th></tr></thead><tbody>${list.map((d) => `<tr><td>${dayName(d.date)}</td><td>${clock(d.in)}</td><td>${clock(d.out)}</td><td>${status(d)}</td></tr>`).join("") || '<tr><td colspan="4">لسه مفيش أيام متسجلة.</td></tr>'}</tbody></table></div>
@@ -108,10 +113,12 @@ const V = {
   },
   set: {
     load: () => call("m.setup").then((s) => (S.setup = s)),
-    draw: (d) => `<h2>الموظفين</h2><div class="box">${d.staff.map((e) => `<div class="row"><div><b>${esc(e.name)}</b> ${e.active ? "" : "<small>(متوقف)</small>"}<br><small>${e.role === "manager" ? "مدير، " : ""}${e.remote ? "بيشتغل من البيت كمان، " : ""}${e.leave == null ? "" : `إجازات ${e.leaveUsed} من ${e.leave}، `}${e.phones ? "موبايله متسجل" : "موبايله لسه مش متسجل"}</small>${e.shared ? `<br><small class="late">نفس الموبايل متسجل لـ ${esc(e.shared)}</small>` : ""}</div><span class="act">${e.active ? `<button data-inv="${e.id}">لينك التسجيل</button>` : ""}<button data-staff="${e.id}">تعديل</button></span></div>`).join("")}<div class="row"><button data-staff="0">ضيف موظف</button></div></div>
+    draw: (d) => `<h2>ورقة الكود</h2><p class="m">كود ثابت تطبعه وتعلقه. بيشتغل بس لما الموظف يكون قريب من المكان اللي حفظته.</p><div class="box">${d.places.map((p) => `<div class="row"><div><b>${esc(p.name)}</b><br><small>التسجيل لحد ${p.radius} متر من <a target="_blank" rel="noopener" href="https://www.google.com/maps?q=${+p.lat},${+p.lng}">المكان ده على الخريطة</a></small></div><span class="act"><a class="btn go" target="_blank" href="paper.html#${new URLSearchParams({ k: p.code, n: p.name })}">اطبع الورقة</a><button data-place="${p.id}">احفظ المكان من جديد</button><button data-poff="${p.id}">وقّفها</button></span></div>`).join("")}
+        ${d.places.length ? "<details><summary>ضيف مكان تاني</summary>" : ""}<form class="filters" data-form="place"><label>اسم المكان<input name="name" required maxlength="40" value="${d.places.length ? "" : "المكتب"}"></label><label>المسافة المسموحة (متر)<input type="number" name="radius" min="50" max="1000" required value="150"></label><button class="go">احفظ مكان الشغل</button></form><p class="m">دوس «احفظ مكان الشغل» من موبايلك وإنت واقف في المكان. الطباعة بعد كده من أي جهاز.</p>${d.places.length ? "</details>" : ""}</div>
+      <h2>الموظفين</h2><div class="box">${d.staff.map((e) => `<div class="row"><div><b>${esc(e.name)}</b> ${e.active ? "" : "<small>(متوقف)</small>"}<br><small>${e.role === "manager" ? "مدير، " : ""}${e.remote ? "بيشتغل من البيت كمان، " : ""}${e.leave == null ? "" : `إجازات ${e.leaveUsed} من ${e.leave}، `}${e.phones ? "موبايله متسجل" : "موبايله لسه مش متسجل"}</small>${e.shared ? `<br><small class="late">نفس الموبايل متسجل لـ ${esc(e.shared)}</small>` : ""}</div><span class="act">${e.active ? `<button data-inv="${e.id}">لينك التسجيل</button>` : ""}<button data-staff="${e.id}">تعديل</button></span></div>`).join("")}<div class="row"><button data-staff="0">ضيف موظف</button></div></div>
       <h2>الشيفتات</h2><div class="box">${d.shifts.map((s) => `<div class="row"><div><b>${esc(s.name)}</b><br><small>${clockStr(s.start)} لـ ${clockStr(s.end)}، سماح ${s.grace} د، خروج شخصي لحد ${s.brk} د<br>الراحة: ${WD.filter((_, i) => !s.days.includes(i)).join("، ") || "مفيش"}</small></div><button data-shift="${s.id}">تعديل</button></div>`).join("")}<div class="row"><button data-shift="0">ضيف شيفت</button></div></div>
       <h2>الإجازات</h2><div class="box"><form class="filters" data-form="off"><label>لمين${sel("employee", "", "الكل (إجازة رسمية)")}</label><label>النوع<select name="kind"><option value="leave">بمرتب</option><option value="unpaid">من غير مرتب</option></select></label><label>من<input type="date" name="from" required></label><label>لـ<input type="date" name="to"></label><label>ملاحظة<input name="note" maxlength="200"></label><button class="go">ضيف إجازة</button></form>${d.off.map((o) => `<div class="row"><span>${dayName(o.day)}: ${esc(o.name || "الكل")} <small>${o.kind === "unpaid" ? "من غير مرتب " : ""}${esc(o.note)}</small></span><button data-offdel="${o.id}">شيل</button></div>`).join("")}</div>
-      <h2>شاشة المكان</h2><p class="m">دي شاشة الكود اللي الموظفين بيصوّروه. لو عايز تفتح صفحة المدير على كمبيوتر، استخدم «لينك التسجيل» اللي جنب اسمك فوق.</p><div class="box">${d.kiosks.map((k) => `<div class="row"><div><b>${esc(k.name)}</b><br><small>${k.live ? "شغالة دلوقتي" : k.paired ? "مقفولة أو مفيش نت" : "مستنية التشغيل"}</small></div><span class="act"><button data-kiosk="${k.id}">لينك جديد</button><button data-koff="${k.id}">وقّفها</button></span></div>`).join("")}<form class="filters" data-form="kiosk"><label>اسم المكان<input name="name" required maxlength="40"></label><button>ضيف شاشة</button></form></div>`,
+      <h2>شاشة المكان</h2><p class="m">اختيارية، بدل الورقة: كود بيتغير كل 20 ثانية على شاشة. لو عايز تفتح صفحة المدير على كمبيوتر، استخدم «لينك التسجيل» اللي جنب اسمك فوق.</p><div class="box">${d.kiosks.map((k) => `<div class="row"><div><b>${esc(k.name)}</b><br><small>${k.live ? "شغالة دلوقتي" : k.paired ? "مقفولة أو مفيش نت" : "مستنية التشغيل"}</small></div><span class="act"><button data-kiosk="${k.id}">لينك جديد</button><button data-koff="${k.id}">وقّفها</button></span></div>`).join("")}<form class="filters" data-form="kiosk"><label>اسم المكان<input name="name" required maxlength="40"></label><button>ضيف شاشة</button></form></div>`,
   },
 };
 const TABS = () => [...(S.me.tracked || S.me.role !== "manager" ? [["me", "بصمتي"]] : []), ["today", "النهارده"], ["hist", "السجل"], ["month", "الشهر"], ["pay", "المرتبات"], ["adv", "السلف"], ["req", `الطلبات${S.me.pending ? ` (${S.me.pending})` : ""}`], ["set", "الإعدادات"]];
@@ -145,6 +152,7 @@ function saveCsv(name, rows) {
 // ---------- الرسم ----------
 function draw() {
   if (S.join) return app(`<div class="c box"><h1>أهلًا ${esc(S.join.name)}</h1><p class="m">هتسجل ${PHONE ? "بصمة الموبايل ده" : "الكمبيوتر ده"} مرة واحدة بس، وبعدها تدخل منه على طول.</p><button class="go punch" data-a="join">${FP}${PHONE ? "سجّل بصمتك" : "سجّل الكمبيوتر"}</button>${HOW}<p class="m">بصمتك بتفضل على جهازك ومش بتتبعت لينا.</p></div>`, true);
+  if (S.retry) return app(`<div class="c box"><h1>لازم نتأكد إنك في المكان</h1><p class="m">${S.denied ? (/iPhone|iPad|Macintosh/.test(navigator.userAgent) ? "افتح إعدادات الآيفون، وبعدها الخصوصية والأمن، وبعدها خدمات الموقع. شغّلها، واختار Safari وخليها «أثناء الاستخدام». وارجع هنا ودوس الزرار." : "دوس على العلامة اللي جنب عنوان الصفحة فوق، وبعدها الأذونات، وبعدها الموقع، واختار سماح. وارجع هنا ودوس الزرار.") : "بنشوف مكانك لحظة التسجيل بس، ومش بنتابعك بعدها."}</p><div class="stack" style="margin-top:14px"><button class="go" data-a="retry">جرب تاني</button><button data-a="home">رجوع</button></div></div>`, true);
   if (S.ticket) return app(`<div class="c box"><h1>أهلًا ${esc(S.ticket.name)}</h1><p class="m">${STATE[S.ticket.state]}</p>${buttons(S.ticket.state)}</div>`, true);
   if (!S.me) return app(S.qr ? `<div class="c box"><h1>تسجيل الحضور</h1><button class="go punch" data-p="">${FP}حط بصمتك</button>${HOW}</div>` : `<div class="c box"><h1>البصمة</h1><p class="m">عشان تسجل حضورك، صوّر الكود اللي في المكان بكاميرا موبايلك.</p><button class="go punch" data-a="login">${FP}ادخل ببصمتك</button>${HOW}<p class="m">أول مرة؟ اطلب من المدير لينك التسجيل.</p></div>`, true);
   const man = S.me.role === "manager", head = `<div class="top"><h1>أهلًا ${esc(S.me.name)}</h1><button data-a="out">خروج</button></div>`;
@@ -182,15 +190,21 @@ document.addEventListener("click", (ev) => {
   if (d.offdel) return run(async () => { await call("m.off.del", { id: d.offdel }); await reload(); }, b);
   if (d.koff) return run(async () => { await call("m.kiosk.off", { id: d.koff }); await reload(); }, b);
   if (d.inv) return run(async () => { const e = S.setup.staff.find((x) => x.id === +d.inv), { code } = await call("m.invite", { id: d.inv }); linkBox("لينك تسجيل " + e.name, new URL("./", location.href.split("#")[0]).href + "#join=" + code, "ابعته للموظف نفسه بس. بيشتغل مرة واحدة ولمدة 7 أيام، ولما يسجل موبايل جديد القديم بيتلغي.", `أهلًا ${e.name}، افتح اللينك ده من موبايلك عشان تسجل بصمتك:`); }, b);
+  if (d.poff) return confirm("الورقة المطبوعة هتبطل تشتغل، وهتحتاج تطبع واحدة جديدة. توقفها؟") && run(async () => { await call("m.kiosk.off", { id: d.poff }); await reload(); }, b);
+  if (d.place) { const p = S.setup.places.find((x) => x.id === +d.place); return confirm("مكان الشغل هيتغير للمكان اللي إنت واقف فيه دلوقتي. متأكد؟") && savePlace({ id: p.id, radius: p.radius }, b); }
+  if (a === "retry") { const k = S.retry; return run(() => scan(k)); }
+  if (a === "home") return run(async () => { S.retry = null; await loadMe(); await start(); });
   if (d.kiosk) return run(() => kioskLink({ id: d.kiosk }), b);
 });
 async function kioskLink(x) { const { code } = await call("m.kiosk", x); linkBox("لينك تشغيل الشاشة", new URL("kiosk.html", location.href.split("#")[0]).href + "#pair=" + code, "افتحه مرة واحدة على التابلت أو الموبايل اللي هيتحط في المكان، وسيبه مفتوح ومتوصل بالشاحن."); await reload(); }
+const savePlace = (x, b) => run(async () => { b.textContent = "بنحدد المكان…"; let loc; try { loc = await locate(); } catch (e) { if (e.denied) e.message += " اسمح بيه من إعدادات المتصفح وجرب تاني."; throw e; } await call("m.place", { ...x, loc }); await reload(); say("المكان اتحفظ. افتح «المكان ده على الخريطة» واتأكد إنه صح."); }, b);
 document.addEventListener("submit", (ev) => {
   ev.preventDefault(); const f = ev.target, k = f.dataset.form, d = Object.fromEntries(new FormData(f)), b = f.querySelector("button:not([type=button])");
   if (k === "request") run(async () => { await call("request.create", d); await loadMe(); say("الطلب اتبعت للمدير."); }, b);
   if (k === "fix") run(async () => { await call("m.fix", d); close(); await reload(); say("اتعدل."); }, b);
   if (k === "off") run(async () => { await call("m.off.add", d); await reload(); say("الإجازة اتسجلت."); }, b);
   if (k === "kiosk") run(() => kioskLink(d), b);
+  if (k === "place") savePlace({ name: d.name, radius: +d.radius }, b);
   if (k === "staff") run(async () => { await call("m.staff", { id: d.id, name: d.name, shift: d.shift, leave: d.leave, remote: !!d.remote, tracked: !!d.tracked, active: !!d.active, role: d.manager ? "manager" : "employee" }); close(); await reload(); say("اتحفظ."); }, b);
   if (k === "shift") run(async () => { await call("m.shift", { ...d, grace: +d.grace, brk: +d.brk, days: new FormData(f).getAll("days").map(Number) }); close(); await reload(); say("اتحفظ."); }, b);
   paySubmit(k, d, b);
@@ -200,15 +214,24 @@ document.addEventListener("change", (ev) => {
   const d = Object.fromEntries(new FormData(f)); if (k === "hist") Object.assign(S.f, { from: d.from, to: d.to, employee: d.employee, only: !!d.only }); else S.f.month = d.month;
   run(async () => { S.data = await V[k].load(); });
 });
+async function start() { if (S.me && !S.qr && S.me.remote) await prepare().catch(() => {}); if (S.me?.role === "manager" && V[S.tab]) await open(S.tab); }
+// كود الورقة: المكان بيتأكد الأول، وبعده زرار البصمة. المدير اللي مش بيتحسب له حضور بيدخل على صفحته على طول
+async function scan(k) {
+  S.retry = null; S.qr = k;
+  await loadMe();
+  if (S.me?.role === "manager" && !S.me.tracked) { S.qr = null; return start(); }
+  try { await prepare(); } catch (e) { S.qr = null; S.retry = k; S.denied = !!e.denied; throw e; }
+  if (S.me?.tracked) S.tab = "me";
+}
 async function boot() {
   const join = hashParam("join"), qr = hashParam("k");
   await run(async () => {
     if (!window.PublicKeyCredential) throw new Error("المتصفح ده مش بيدعم البصمة. افتح الصفحة من Chrome أو Safari.");
     if (join) { S.join = await api("join.start", { code: join }); return; }
+    if (paper(qr)) { clearHash(); return scan(qr); }
     if (qr) { clearHash(); S.qr = qr; try { await prepare(); } catch (e) { S.qr = null; await loadMe(); if (S.me && V[S.tab]) await open(S.tab); throw e; } }
     await loadMe(); if (S.me?.tracked && S.qr) S.tab = "me";
-    if (S.me && !S.qr && S.me.remote) await prepare().catch(() => {});
-    if (S.me?.role === "manager" && V[S.tab]) await open(S.tab);
+    await start();
   });
 }
 addEventListener("hashchange", () => { if (location.hash) boot(); });

@@ -14,8 +14,10 @@ const post = async (op, b) => { const r = await fetch(API, { method: "POST", bod
     await c.route(/fonts\.g/, (r) => r.abort()); p.on("pageerror", (e) => ok(false, "page error", e.message));
     const s = await c.newCDPSession(p); await s.send("WebAuthn.enable");
     await s.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
+    p.at = async (latitude, longitude, accuracy = 15) => { await c.grantPermissions(["geolocation"]); await c.setGeolocation({ latitude, longitude, accuracy }); };
+    p.deny = () => c.clearPermissions();
     p.go = async (u) => { await p.goto("about:blank"); await p.goto(B + u); await p.waitForFunction(() => !/لحظة/.test(document.body.innerText)); };
-    p.has = async (t, m) => { try { await p.waitForFunction((t) => document.body.innerText.includes(t), t, { timeout: 6000 }); ok(true, m || t); } catch { ok(false, m || t, (await p.innerText("body")).slice(0, 400)); } };
+    p.setDefaultTimeout(9000); p.has = async (t, m) => { try { await p.waitForFunction((t) => document.body.innerText.includes(t), t, { timeout: 8000 }); ok(true, m || t); } catch { ok(false, m || t, (await p.innerText("body")).slice(0, 400)); } };
     return p;
   };
   const code = "bootstrap-code", hash = crypto.createHash("sha256").update(code).digest("base64url");
@@ -76,6 +78,31 @@ const post = async (op, b) => { const r = await fetch(API, { method: "POST", bod
   const np = await user(); const closed = () => np.evaluate(() => { navigator.credentials.get = navigator.credentials.create = () => Promise.reject(new DOMException("", "NotAllowedError")); });
   await np.go(""); await np.has("نافذة من الكمبيوتر نفسه", "login explains the window on a computer"); ok(await np.evaluate(() => typeof PHONE === "boolean" && PHONE === false), "computer is not treated as a phone"); { const c = await br.newContext({ ...require("playwright").devices["Pixel 7"] }), q = await c.newPage(); await c.route(/fonts\.g/, (r) => r.abort()); await q.goto(B); await q.waitForFunction(() => document.body.innerText.includes("نافذة من موبايلك نفسه"), null, { timeout: 6000 }).then(() => ok(true, "phone wording on a phone"), () => ok(false, "phone wording on a phone")); await c.close(); } await closed(); await np.click("[data-a=login]"); await np.has("محتاج لينك تسجيل جديد", "failed login says what to do"); await np.screenshot({ path: OUT + "/x1.png", fullPage: true });
   await np.go(await invite(4)); await closed(); await np.click("[data-a=join]"); await np.has("قبل ما التسجيل يخلص", "failed enrolment says what to do"); await np.go(np.url().replace(B, "")); await np.click("[data-a=join]"); await np.has("أهلًا", "same link works after a failed try");
+  // ورقة الكود الثابت: بتشتغل في المكان بس
+  const X = 30.0444, Y = 31.2357;
+  await m.click("[data-tab=set]"); await m.click("[data-form=place] .go"); await m.has("اللوكيشن مقفول", "saving the place needs location");
+  await m.at(X, Y, 900); await m.click("[data-form=place] .go"); await m.has("مش متحدد بدقة", "rough place refused"); ok(db("select count(*) from private.kiosks where lat is not null") === "0", "nothing saved from a rough place");
+  await m.at(X, Y); await m.click("[data-form=place] .go"); await m.has("المكان اتحفظ", "manager saves the place"); await m.screenshot({ path: OUT + "/paper_set.png", fullPage: true });
+  const plink = await m.getAttribute("a[href^='paper.html']", "href"), fixed = new URLSearchParams(plink.split("#")[1]).get("k"); ok(/^f\.\d+\./.test(fixed), "fixed code made", plink);
+  const pp = await user({ width: 794, height: 1123 }); await pp.goto(B + plink); await pp.waitForSelector("#qr svg"); await pp.screenshot({ path: OUT + "/paper.png" }); const pdf = await pp.pdf({ preferCSSPageSize: true, path: OUT + "/paper.pdf" }); ok((pdf.toString("latin1").match(/\/Type\s*\/Page\b/g) || []).length === 1, "paper prints on one page");
+  await pp.goto("about:blank"); await pp.goto(B + "paper.html"); await pp.has("افتح الورقة من شاشة المدير", "paper page without a code");
+  const u = await user(); await u.go(await invite(3)); await u.click("[data-a=join]"); await u.has("بصمتك اتسجلت", "phone enrols for the paper test");
+  const cnt = () => db("select count(*) from attendance where employee_id=3"), c0 = cnt();
+  await u.go("#k=" + fixed); await u.has("لازم نتأكد إنك في المكان", "no location, no punch"); ok(!(await u.$("[data-p]")), "no button without location"); await u.has("واختار سماح", "says how to allow location"); await u.screenshot({ path: OUT + "/paper_deny.png" });
+  await u.at(X + 0.05, Y); await u.click("[data-a=retry]"); await u.has("إنت بعيد عن المكان بحوالي 6 كيلو", "far away refused"); ok(!(await u.$("[data-p]")), "no button when far"); await u.screenshot({ path: OUT + "/paper_far.png" });
+  await u.at(X + 0.0018, Y); await u.click("[data-a=retry]"); await u.has("بحوالي 200 متر", "200 metres refused");
+  await u.at(X, Y, 1500); await u.click("[data-a=retry]"); await u.has("مش محدد مكانك بالظبط", "rough location refused");
+  await u.click("[data-a=home]"); await u.has("صوّر الكود اللي في المكان", "back to own page");
+  await u.at(X + 0.0009, Y); await u.go("#k=" + fixed); await u.has("سجّل حضور", "inside the place"); ok(!u.url().includes("k="), "paper code removed from address"); await u.click("[data-p=in]"); await u.has("اتسجل حضورك", "check in with the paper"); ok(+cnt() === +c0 + 1, "one period stored"); ok(db("select in_remote from attendance where employee_id=3 order by id desc limit 1") === "f", "counted as in the office");
+  await u.go("#k=" + fixed); await u.has("سجّل انصراف"); await u.evaluate(() => (S.prep.at -= 200000)); await u.click("[data-p=end]"); await u.has("اتسجل انصرافك", "same paper works again, even after waiting");
+  await u.evaluate(() => localStorage.removeItem("token")); await u.go("#k=" + fixed); await u.click("[data-p]"); await u.has("أهلًا كريم"); await u.click("[data-p=in]"); await u.has("اتسجل حضورك", "signed-out paper flow works");
+  const P = async (loc, qr = fixed) => { const [c, d] = await post("punch.start", { qr, loc }); return c + " " + (d.error || "ok"); };
+  ok(/^400 لازم تسمح/.test(await P()) && /^400 لازم/.test(await P({ lat: "30", lng: Y, acc: 5 })) && /^400 لازم/.test(await P({ lat: X, lng: Y, acc: -1 })), "server refuses missing or odd location");
+  ok(/^400 .*مش سليم/.test(await P({ lat: X, lng: Y, acc: 5 }, "f.1.AAAAAAAAAAAAAAAAAAAAAA")) && /^400 .*مش سليم/.test(await P({ lat: X, lng: Y, acc: 5 }, fixed + "x")), "forged paper refused"); ok((await P({ lat: X, lng: Y, acc: 5 })) === "200 ok", "server accepts the right place");
+  ok((await post("m.place", {}))[0] === 401 && (await post("m.place", { token: await u.evaluate(() => localStorage.getItem("token")) }))[0] === 403, "only the manager saves the place");
+  await m.at(X + 0.02, Y); m.once("dialog", (d) => d.accept()); await m.click("[data-place]"); await m.has("المكان اتحفظ", "place moved"); ok(/^400 إنت بعيد/.test(await P({ lat: X, lng: Y, acc: 5 })) && (await P({ lat: X + 0.02, lng: Y, acc: 5 })) === "200 ok", "same paper follows the new place");
+  await m.goto(B + "#k=" + fixed); await m.reload(); await m.has("سارة", "manager scan opens the manager page"); await m.click("[data-tab=set]"); await m.waitForSelector("[data-poff]");
+  m.once("dialog", (d) => d.accept()); await m.click("[data-poff]"); await m.waitForFunction(() => !document.querySelector("[data-poff]")); ok(/^400 .*متوقفة/.test(await P({ lat: X + 0.02, lng: Y, acc: 5 })), "stopped paper refused"); ok((await k.evaluate(() => shown)) && !!(await m.$("[data-koff]")), "changing screen is untouched");
   // إيقاف
   await m.click('[data-staff="4"]'); await m.uncheck("dialog [name=active]"); await m.click("dialog .go"); await m.has("متوقف"); await w.go(""); await w.has("ادخل ببصمتك", "deactivated staff signed out"); await w.click("[data-a=login]"); await w.has("مش متسجلة", "their passkey stops working");
   await m.click('[data-staff="1"]'); await m.uncheck("dialog [name=manager]"); await m.click("dialog .go"); await m.has("مينفعش توقف نفسك", "manager cannot lock themselves out"); await m.click("[data-a=close]");
