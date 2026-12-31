@@ -1,4 +1,4 @@
-import { summarizeDay as S } from "../supabase/functions/api/calc.ts";
+import { meters, summarizeDay as S } from "../supabase/functions/api/calc.ts";
 const shift = { start: 540, end: 1020, grace: 20, brk: 60 };
 const d = (periods: any[], o = {}) => S({ periods, shift, workday: true, off: null, isToday: false, now: 0, counted: true, ...o });
 const P = (i: any, o: any, k: any = "end") => ({ i, o, k: o == null ? null : k });
@@ -20,4 +20,6 @@ eq("today after end", d([], { isToday: true, now: 1100 }), { status: "absent" })
 eq("friday", d([], { workday: false }), { status: "off" }); eq("friday work", d([P(600, 720)], { workday: false }), { deduct: 0, extra: 120, status: "present" });
 eq("leave", d([], { off: "leave" }), { status: "leave" }); eq("before start", d([], { counted: false }), { status: "none" });
 eq("cap", d([P(1100, 1110)]), { deduct: 480 }); eq("extra", d([P(540, 1080)]), { extra: 60 });
+const at = { lat: 30.0444, lng: 31.2357 }, near = (a: number, b: number) => Math.abs(a - b) < 1;
+if (!near(meters(at, at), 0) || !near(meters(at, { lat: 30.0454, lng: 31.2357 }), 111.2) || !near(meters(at, { lat: 30.0444, lng: 31.2367 }), 96.3)) throw new Error("meters");
 eq("only checkout", d([{ i: null, o: 1020, k: "end" }]), { missing: true, late: 0, deduct: 0 });

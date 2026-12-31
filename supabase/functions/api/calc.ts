@@ -57,3 +57,9 @@ export function totals(days: ReturnType<typeof summarizeDay>[]) {
   }
   return t;
 }
+
+// المسافة بالمتر بين نقطتين على الخريطة
+export function meters(a: { lat: number; lng: number }, b: { lat: number; lng: number }) {
+  const r = Math.PI / 180, x = Math.sin((b.lat - a.lat) * r / 2), y = Math.sin((b.lng - a.lng) * r / 2);
+  return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(x * x + Math.cos(a.lat * r) * Math.cos(b.lat * r) * y * y)));
+}

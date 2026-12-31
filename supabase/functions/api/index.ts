@@ -1,6 +1,6 @@
 import postgres from "postgres";
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
-import { summarizeDay, totals, type Period } from "./calc.ts";
+import { meters, summarizeDay, totals, type Period } from "./calc.ts";
 import { ADVANCE_LIMIT, payslip, splitAdvance, type Advance, type Item, type Review, type Slip } from "./pay.ts";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 3, idle_timeout: 20 });
@@ -44,7 +44,25 @@ async function mac(text: string) {
   return b64u(new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(text))).slice(0, 16));
 }
 const qrToken = async (kiosk: number, slot: number) => `${kiosk}.${slot}.${await mac(`${kiosk}.${slot}`)}`;
-async function checkQr(v: unknown) {
+// كود الورقة المطبوعة: ثابت، وبيشتغل بس لو الموبايل قريب من المكان المحفوظ
+const paperToken = async (kiosk: number) => `f.${kiosk}.${await mac(`f.${kiosk}`)}`;
+function location(v: unknown) {
+  const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>, n = (x: unknown, lo: number, hi: number) => typeof x === "number" && x >= lo && x <= hi;
+  if (!n(o.lat, -90, 90) || !n(o.lng, -180, 180) || !n(o.acc, 0, 1e8)) bad("لازم تسمح باللوكيشن عشان نتأكد إنك في المكان.");
+  return o as { lat: number; lng: number; acc: number };
+}
+async function checkPaper(token: string, where: unknown) {
+  const k = token.split(".")[1] ?? "";
+  if (!/^\d{1,9}$/.test(k) || token !== (await paperToken(Number(k)))) bad("الكود ده مش سليم. صوّر الورقة اللي في المكان تاني.");
+  const [p] = await sql`select lat, lng, radius from private.kiosks where id = ${k} and active and lat is not null`;
+  if (!p) bad("الورقة دي متوقفة. اسأل المدير على الورقة الجديدة.");
+  const l = location(where), far = meters(l, p as { lat: number; lng: number });
+  if (l.acc > 200 || (far > p.radius && far - l.acc <= p.radius)) bad("الموبايل مش محدد مكانك بالظبط. شغّل اللوكيشن الدقيق والواي فاي، وجرب تاني.");
+  if (far > p.radius) bad(`إنت بعيد عن المكان بحوالي ${far < 1000 ? `${Math.round(far / 10) * 10} متر` : `${Math.round(far / 1000)} كيلو`}. لازم تكون في المكان عشان تسجل.`);
+  return Number(k);
+}
+async function checkQr(v: unknown, where?: unknown) {
+  if (typeof v === "string" && v.startsWith("f.")) return await checkPaper(v, where);
   const [k, s, m] = String(v ?? "").split(".");
   if (!/^\d{1,9}$/.test(k ?? "") || !/^\d{1,12}$/.test(s ?? "") || m !== (await mac(`${k}.${s}`))) bad("الكود ده مش سليم. صوّر الكود اللي على الشاشة تاني.");
   const age = Date.now() / 1000 - Number(s) * SLOT;
@@ -287,7 +305,7 @@ const ops: Record<string, (b: any) => Promise<unknown>> = {
   async logout(b) { if (typeof b.token === "string") await sql`delete from private.sessions where token_hash = ${await sha(b.token)}`; return {}; },
 
   // الكود بيتأكد أول ما الصفحة تفتح، وبعدها معاه دقيقتين يحط بصمته
-  "punch.start": async (b) => authOptions("punch", { kiosk: b.qr ? await checkQr(b.qr) : null }),
+  "punch.start": async (b) => authOptions("punch", { kiosk: b.qr ? await checkQr(b.qr, b.loc) : null }),
   async "punch.finish"(b) {
     const ch = await useChallenge(b.id, "punch"), e = await verifyPasskey(b.response, ch.challenge), kiosk = ch.kiosk_id == null ? null : Number(ch.kiosk_id);
     if (kiosk == null && !e.can_remote) bad("لازم تصوّر الكود اللي في المكان.");
@@ -343,7 +361,8 @@ const ops: Record<string, (b: any) => Promise<unknown>> = {
         from public.employees e left join private.passkeys p on p.employee_id = e.id group by e.id order by e.active desc, e.id`,
       shifts: await sql`select id::int, name, to_char(start_time, 'HH24:MI') as start, to_char(end_time, 'HH24:MI') as "end", grace_minutes as grace, break_minutes as brk, work_days as days from public.shifts where active order by id`,
       off: await sql`select d.id::int, d.day::text, d.kind, d.note, e.name from public.days_off d left join public.employees e on e.id = d.employee_id where d.day >= (now() at time zone ${TZ})::date - 31 order by d.day desc limit 200`,
-      kiosks: await sql`select id::int, name, token_hash is not null as paired, last_seen > now() - interval '3 minutes' as live from private.kiosks where active order by id`,
+      kiosks: await sql`select id::int, name, token_hash is not null as paired, last_seen > now() - interval '3 minutes' as live from private.kiosks where active and lat is null order by id`,
+      places: await Promise.all((await sql`select id::int, name, lat, lng, radius from private.kiosks where active and lat is not null order by id`).map(async (p) => ({ ...p, code: await paperToken(p.id) }))),
     };
   },
   async "m.staff"(b) {
@@ -396,6 +415,15 @@ const ops: Record<string, (b: any) => Promise<unknown>> = {
     await manager(b.token);
     const k = b.id ? id(b.id) : (await sql`insert into private.kiosks (name) values (${str(b.name, 40, "اسم المكان")}) returning id::int`)[0].id;
     return { code: await newInvite({ kiosk: k }) };
+  },
+  // المدير بيقف في المكان ويحفظه من موبايله. من غير id بيعمل ورقة جديدة، ومعاه بيغيّر مكان ورقة موجودة والكود بيفضل زي ما هو
+  async "m.place"(b) {
+    await manager(b.token);
+    const l = location(b.loc), v = { lat: l.lat, lng: l.lng, radius: int(b.radius, 50, 1000, "المسافة") };
+    if (l.acc > 100) bad("المكان مش متحدد بدقة. افتح الصفحة من موبايلك وإنت واقف في المكان، وشغّل اللوكيشن والواي فاي، وجرب تاني.");
+    const r = b.id ? await sql`update private.kiosks set ${sql(v)} where id = ${id(b.id)} and active and lat is not null returning id` : await sql`insert into private.kiosks ${sql({ name: str(b.name, 40, "اسم المكان"), ...v })} returning id`;
+    if (!r.length) bad("الورقة دي متوقفة.");
+    return {};
   },
   async "m.kiosk.off"(b) { await manager(b.token); await sql`update private.kiosks set active = false, token_hash = null where id = ${id(b.id)}`; return {}; },
 
@@ -523,7 +551,7 @@ const ops: Record<string, (b: any) => Promise<unknown>> = {
       const [i] = await q`update private.invites set used_at = now() where code_hash = ${hash} and kiosk_id is not null and used_at is null and expires_at > now() returning kiosk_id`;
       if (!i) bad("لينك الشاشة ده خلص أو اتستخدم. اعمل لينك جديد من شاشة المدير.");
       const h = await sha(token);
-      await q`update private.kiosks set token_hash = ${h} where id = ${i.kiosk_id} and active`;
+      await q`update private.kiosks set token_hash = ${h} where id = ${i.kiosk_id} and active and lat is null`;
       return { token };
     });
   },
