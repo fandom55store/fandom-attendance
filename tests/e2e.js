@@ -36,7 +36,7 @@ const post = async (op, b) => { const r = await fetch(API, { method: "POST", bod
   ok(!(await s.$("[data-p]")), "office worker gets no button without the QR"); await s.has("صوّر الكود");
   await s.screenshot({ path: OUT + "/e1.png", fullPage: true });
   // حضور بالكود
-  await s.go("#k=" + (await qr())); await s.screenshot({ path: OUT + "/e2.png", fullPage: true }); await s.click("[data-p=in]"); await s.has("اتسجل حضورك", "check in with QR"); ok(!s.url().includes("k="), "code removed from address");
+  await s.go("#k=" + (await qr())); await s.screenshot({ path: OUT + "/e2.png", fullPage: true }); await s.click("[data-p=in]"); await s.has("اتسجل حضورك", "check in with QR"); await s.screenshot({ path: OUT + "/e3.png" }); ok(!s.url().includes("k="), "code removed from address");
   await s.go("#k=" + (await qr())); await s.click("[data-p=break]"); await s.has("لما ترجع", "personal exit");
   await s.go("#k=" + (await qr())); await s.has("سجّل رجوعك"); await s.click("[data-p=in]"); await s.has("اتسجل حضورك", "return");
   await s.go("#k=" + (await qr())); await s.click("[data-p=errand]"); await s.has("مأمورية", "errand");
@@ -72,6 +72,10 @@ const post = async (op, b) => { const r = await fetch(API, { method: "POST", bod
   // إجازة وشيفت
   await m.click("[data-tab=set]"); await m.fill("[data-form=off] [name=from]", D); await m.click("[data-form=off] .go"); await m.has("الإجازة اتسجلت"); await m.click("[data-offdel]"); await m.click("[data-shift='1']"); await m.fill("[name=start]", "10:00"); await m.click("[data-form=shift] .go"); await m.has("10:00 ص");
   ok(db("select string_agg(active::text||shift_n,',' order by id) from (select s.id,active,(select count(*) from employees where shift_id=s.id) shift_n from shifts s) z") === "false0,true3", "shift edit keeps the old version"); await m.screenshot({ path: OUT + "/m5.png", fullPage: true });
+  // نافذة البصمة اتقفلت أو الموبايل مش متسجل: الكلام يقول يعمل إيه
+  const np = await user(); const closed = () => np.evaluate(() => { navigator.credentials.get = navigator.credentials.create = () => Promise.reject(new DOMException("", "NotAllowedError")); });
+  await np.go(""); await np.has("نافذة من موبايلك نفسه", "login explains the phone window"); await closed(); await np.click("[data-a=login]"); await np.has("محتاج لينك تسجيل جديد", "failed login says what to do"); await np.screenshot({ path: OUT + "/x1.png", fullPage: true });
+  await np.go(await invite(4)); await closed(); await np.click("[data-a=join]"); await np.has("قبل ما التسجيل يخلص", "failed enrolment says what to do"); await np.go(np.url().replace(B, "")); await np.click("[data-a=join]"); await np.has("أهلًا", "same link works after a failed try");
   // إيقاف
   await m.click('[data-staff="4"]'); await m.uncheck("dialog [name=active]"); await m.click("dialog .go"); await m.has("متوقف"); await w.go(""); await w.has("ادخل ببصمتك", "deactivated staff signed out"); await w.click("[data-a=login]"); await w.has("مش متسجلة", "their passkey stops working");
   await m.click('[data-staff="1"]'); await m.uncheck("dialog [name=manager]"); await m.click("dialog .go"); await m.has("مينفعش توقف نفسك", "manager cannot lock themselves out"); await m.click("[data-a=close]");

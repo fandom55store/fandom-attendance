@@ -13,10 +13,13 @@ async function passkey(fn, options) {
   try { return await fn({ optionsJSON: options }); }
   catch (e) {
     if (e.name === "InvalidStateError") throw new Error("الموبايل ده متسجل قبل كده.");
-    if (e.name === "NotAllowedError" || e.name === "AbortError") throw new Error("البصمة اتلغت. جرب تاني.");
+    if (e.name === "NotAllowedError" || e.name === "AbortError") throw new Error(fn === startRegistration
+      ? "النافذة اتقفلت قبل ما التسجيل يخلص. دوس «سجّل بصمتك» تاني، ولما الموبايل يسألك وافق وحط صباعك."
+      : "البصمة ما كملتش. لو ظهرتلك نافذة فيها اسمك، دوس تاني ووافق وحط صباعك. لو اسمك ما ظهرش، يبقى الموبايل أو المتصفح ده مش متسجل، ومحتاج لينك تسجيل جديد من المدير.");
     throw new Error("الموبايل ما قدرش يفتح البصمة. اتأكد إن قفل الشاشة بالبصمة أو الوش شغال، وافتح الصفحة من Chrome أو Safari.");
   }
 }
+const HOW = '<p class="m">هتظهرلك نافذة من موبايلك نفسه. وافق عليها، وحط صباعك على المكان اللي بتفتح بيه الموبايل.</p>';
 const ready = () => S.prep && Date.now() - S.prep.at < 110000;
 async function prepare() { S.prep = { ...(await api("punch.start", { qr: S.qr || undefined })), at: Date.now() }; }
 async function punch(action) {
@@ -140,9 +143,9 @@ function saveCsv(name, rows) {
 
 // ---------- الرسم ----------
 function draw() {
-  if (S.join) return app(`<div class="c box"><h1>أهلًا ${esc(S.join.name)}</h1><p class="m">هتسجل بصمة الموبايل ده مرة واحدة بس، وبعدها تستخدمها كل يوم.</p><button class="go punch" data-a="join">${FP}سجّل بصمتك</button><p class="m">بصمتك بتفضل على موبايلك ومش بتتبعت لينا.</p></div>`, true);
+  if (S.join) return app(`<div class="c box"><h1>أهلًا ${esc(S.join.name)}</h1><p class="m">هتسجل بصمة الموبايل ده مرة واحدة بس، وبعدها تستخدمها كل يوم.</p><button class="go punch" data-a="join">${FP}سجّل بصمتك</button>${HOW}<p class="m">بصمتك بتفضل على موبايلك ومش بتتبعت لينا.</p></div>`, true);
   if (S.ticket) return app(`<div class="c box"><h1>أهلًا ${esc(S.ticket.name)}</h1><p class="m">${STATE[S.ticket.state]}</p>${buttons(S.ticket.state)}</div>`, true);
-  if (!S.me) return app(S.qr ? `<div class="c box"><h1>تسجيل الحضور</h1><button class="go punch" data-p="">${FP}حط بصمتك</button></div>` : `<div class="c box"><h1>البصمة</h1><p class="m">عشان تسجل حضورك، صوّر الكود اللي في المكان بكاميرا موبايلك.</p><button class="go punch" data-a="login">${FP}ادخل ببصمتك</button><p class="m">أول مرة؟ اطلب من المدير لينك التسجيل.</p></div>`, true);
+  if (!S.me) return app(S.qr ? `<div class="c box"><h1>تسجيل الحضور</h1><button class="go punch" data-p="">${FP}حط بصمتك</button>${HOW}</div>` : `<div class="c box"><h1>البصمة</h1><p class="m">عشان تسجل حضورك، صوّر الكود اللي في المكان بكاميرا موبايلك.</p><button class="go punch" data-a="login">${FP}ادخل ببصمتك</button>${HOW}<p class="m">أول مرة؟ اطلب من المدير لينك التسجيل.</p></div>`, true);
   const man = S.me.role === "manager", head = `<div class="top"><h1>أهلًا ${esc(S.me.name)}</h1><button data-a="out">خروج</button></div>`;
   if (!man) return app(head + vMe(), true);
   const nav = `<nav class="tabs">${TABS().map(([k, l]) => `<button data-tab="${k}" aria-pressed="${S.tab === k}">${l}</button>`).join("")}</nav>`;
